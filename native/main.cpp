@@ -31,7 +31,8 @@
 // 1.1.8-fix1: unofficial fix for game patch 1.0.1.0 (DLL only; mod.lua/mod.json stay 1.1.8).
 // 1.1.8-fix2: the window check no longer blocks looting under Proton (see GameWindowOpen).
 // 1.1.8-fix4: a missing items.txt is named in English with the fix, in the log and the F8 menu.
-extern const char* const kModVersion = "1.1.8-fix4";
+// 1.1.8-fix5: game patch 1.0.2.0 (new pickup lookup with a permission check, see "Game knowledge").
+extern const char* const kModVersion = "1.1.8-fix5";
 
 // ---------------------------------------------------------------------------
 // dinput8 proxy
@@ -382,7 +383,7 @@ static uint8_t* FindUniqueIn(uint8_t* start, size_t size, const char* text, int*
     const size_t n = p.bytes.size();
     for (size_t i = 0; i + n <= size; ++i) {
         uint8_t* at = start + i;
-        if (at[0] != p.bytes[0]) continue;
+        if (p.mask[0] && at[0] != p.bytes[0]) continue;   // fast reject; a pattern may start with ?? (pull)
         bool ok = true;
         for (size_t k = 1; k < n; ++k) {
             if (p.mask[k] && at[k] != p.bytes[k]) { ok = false; break; }
@@ -432,6 +433,12 @@ static int32_t Rel32(const uint8_t* from, const void* to)
     return (int32_t)(reinterpret_cast<const uint8_t*>(to) - from);
 }
 
+// Target of a rel32 (call, jmp, jcc, rip-relative disp) whose 4 bytes at `disp` end the instruction
+static uint8_t* RelTarget(uint8_t* disp)
+{
+    return disp + 4 + *reinterpret_cast<int32_t*>(disp);
+}
+
 static bool InRel32(const uint8_t* from, const void* to)
 {
     int64_t d = reinterpret_cast<const uint8_t*>(to) - from;
@@ -456,7 +463,7 @@ static uint8_t* AllocNear(uint8_t* target, size_t size)
 }
 
 // ---------------------------------------------------------------------------
-// Game knowledge (Enshrouded 1.0.1.0, exe stamp 6ae4601e)
+// Game knowledge (Enshrouded 1.0.2.0, exe stamp 6b10442d)
 // ---------------------------------------------------------------------------
 // 1.0.1.0 measures the magnet distance differently: xmm7 is now the linear distance to the target's
 // surface, max(0, |d| - size * 0.5), where 1.0 had the squared centre distance. The max-distance
@@ -464,17 +471,32 @@ static uint8_t* AllocNear(uint8_t* target, size_t size)
 // 0.5 m, a constant shared with the size scale. The stubs square xmm7 so the dist2 parameters keep
 // their meaning. Patterns of 1.0 (1.1.8) do not match 1.0.1.0 and vice versa; the value check in
 // Patch() refuses any build whose constants differ.
+//
+// 1.0.2.0 ("auto-loot is now checking the permission level", visitors no longer auto-loot) changed
+// the magnet's per-entity path. It queries keen::ecs::RuntimePickupItem (an 8-byte item: id, flags,
+// count) instead of PickupItem, and one helper looks the item up and writes a result byte to the
+// frame (0 = found, 1Fh = the entity has no RuntimePickupItem). That byte is tested right behind the
+// line-of-sight check, before a new permission check (player flags, base areas) and before the
+// radius check; Check(item) then takes a frame struct instead of the component. ALP lets the 1Fh
+// entities (corpses, chests, bushes) on through the permission and radius checks and turns them
+// away from Check() into its gate: the same place and order as up to 1.0.1.0, plus the new rule.
+// The context offsets behind 0x450 moved by 0x18 (one new accessor at 0x468).
 
-static const uint32_t kHashPickupItem = 0x08775A90;            // keen::ecs::PickupItem (qualifiedHash in .cache\types.json)
 static const uint32_t kHashLootedCorpse = 0x761CCA43;          // keen::ecs::DisableColliderModeChanges
 static const uint32_t kHashEnemySettings = 0x67FE5508;         // keen::ecs::EnemySettings (every enemy)
+// The magnet's own query (before 1.0.2.0: PickupItem 0x08775A90). Patch() checks that the query site
+// loads it: the stubs rely on RuntimePickupItem's lookup (result byte, 8-byte item copy).
+static const uint32_t kHashRuntimePickupItem = 0x334F689A;    // keen::ecs::RuntimePickupItem
 
 // Magnet function: box half-extent load "movss xmm5,[rip+X]" (7.0)
+// 1.0.1.0: movaps [rsp+X],xmm11 (was xmm10) in the third line;
+// 1.0.2.0: "mov rax,[rbx+28h]; lea rdx,[rbp+X]" moved in front of the load
 static const char* kSigBox =
     "88 54 24 10 48 89 4C 24 08 55 53 57 48 8D AC 24 ?? ?? ?? ?? 48 81 EC ?? ?? ?? ?? 48 8B 39 48 8B D9 48 8B CF "
     "48 89 7C 24 30 E8 ?? ?? ?? ?? 84 C0 0F 85 ?? ?? ?? ?? 48 89 B4 24 ?? ?? ?? ?? 48 8D 54 24 48 48 8B CF "
-    "44 0F 29 ?? 24 ?? ?? ?? ?? E8 ?? ?? ?? ?? F3 0F 10 2D";   // 1.0.1.0: movaps [rsp+X],xmm11 (was xmm10)
-static const size_t kSigBoxDisp = 0x58;
+    "44 0F 29 ?? 24 ?? ?? ?? ?? E8 ?? ?? ?? ?? "
+    "48 8B 43 28 48 8D 95 ?? ?? ?? ?? F3 0F 10 2D";
+static const size_t kSigBoxDisp = 0x63;
 
 // Magnet constants: movss xmm12 / xmm13 / xmm14,[rip+X]
 //   +0x1B xmm12 = 0.5: size scale and near distance (closer = loot at once, else pull); never redirected
@@ -488,10 +510,12 @@ static const size_t kSigRadiiNear = 0x1B;
 static const size_t kSigRadiiB = 0x2D;
 static const size_t kSigRadiiA = 0x3F;
 
-// Entity query: "mov eax,[PickupItem hash]; ... call Query"
+// Entity query: "mov eax,[component hash]; mov [rsp+20h],eax; ... call Query"
+// (1.0.2.0: the "mov [rbp+X],rsi" in between moved away, the hash is RuntimePickupItem's)
 static const char* kSigQuery =
-    "48 89 85 ?? ?? ?? ?? 8B 05 ?? ?? ?? ?? 89 44 24 20 48 89 B5 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? 20 00 00 00 E8";
-static const size_t kSigQueryCall = 0x23;
+    "48 89 85 ?? ?? ?? ?? 8B 05 ?? ?? ?? ?? 89 44 24 20 48 C7 85 ?? ?? ?? ?? 20 00 00 00 E8";
+static const size_t kSigQueryHash = 0x09;   // disp32 of "mov eax,[rip+X]"
+static const size_t kSigQueryCall = 0x1C;
 
 // First check of the magnet for every entity: "mov r8,[rbx+X]; lea rcx,[rbp+..]; mov rdx,rax;
 // call GetComponent; mov rax,[rax]; mov [rsp+38h],rax; test rax,rax; jne; ...; cmp byte [rax],0;
@@ -500,38 +524,67 @@ static const size_t kSigQueryCall = 0x23;
 static const char* kSigAreaLoot =
     "4C 8B 83 ?? ?? ?? ?? 48 8D 8D ?? ?? ?? ?? 48 8B D0 E8 ?? ?? ?? ?? 48 8B 00 48 89 44 24 38 48 85 C0 "
     "75 07 48 89 44 24 38 EB ?? 80 38 00 0F 85";
+static const size_t kSigAreaLootGetCall = 0x11;   // call GetComponent (also ALP's own g_getComponent)
 static size_t g_ctxAreaLoot = 0;   // 0 = not found: accepts are not restricted (as in 1.0.0)
 
-// "no PickupItem -> skip": je rel32 that we retarget to the loot-all event block
+// Pickup lookup result (1.0.2.0): "cmp byte [rbp+X],0; jne <next entity>; mov rcx,[rsp+38h];
+// mov rax,[rbp+X+8]; mov [rbp+Y],rax". X = the result byte (0 = item found, kNoPickupResult = the entity
+// has no RuntimePickupItem), Y = the item inside the struct that Check() gets. The jne goes to
+// noPickupStub, which lets kNoPickupResult on into the permission and radius checks.
 static const char* kSigNoPickup =
-    "48 8B 08 48 85 C9 0F 84 ?? ?? ?? ?? 48 8D 95 ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? "
-    "44 0F 2F E7 0F 86 ?? ?? ?? ?? 48 8B 83";   // 1.0.1.0: comiss xmm12,xmm7 (was xmm14)
-static const size_t kSigNoPickupJe = 0x06;
-static const size_t kSigNoPickupCheck = 0x13;   // call Check(PickupItem, ctx) – item filter (pickup path)
-static const size_t kSigNoPickupNear = 0x20;    // comiss xmm12,xmm7 (4 bytes) + jbe <pull> (6 bytes) -> nearStub
-static const size_t kSigNoPickupLootAll = 0x2A;
+    "80 BD ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 48 8B 4C 24 38 48 8B 85 ?? ?? ?? ?? 48 89 85";
+static const size_t kSigNoPickupResult = 0x02;   // disp32 of the result byte
+static const size_t kSigNoPickupJne = 0x07;
+static const size_t kSigNoPickupItem = 0x1C;     // disp32 of the item copy in the Check() struct
+static const uint8_t kNoPickupResult = 0x1F;     // the helper's "no RuntimePickupItem" (mov byte [rbx],1Fh)
+static const size_t kHelperScan = 0x100;         // bytes of the lookup helper searched for that store
+static const size_t kCheckMaxAfterNoPickup = 0x200;   // Check() lies at most this far behind the result byte
+static const size_t kItemMaxInStruct = 0x200;    // the item copy lies inside Check()'s struct, below this
 
-// Line of sight: "mov rdx,[rbx+458h]; mov rcx,[rsp+50h]; call HasAreaLoot; test al,al; jne <skip raycast>"
+// Behind the permission and radius checks: "lea rcx,[rbp+Z]; call Check; test al,al; je <next entity>;
+// comiss xmm12,xmm7; jbe <pull>; mov rax,[rbx+...]" (loot-all block). Z = the struct Check() reads.
+// (1.0.1.0: comiss xmm12,xmm7, was xmm14)
+static const char* kSigCheck =
+    "48 8D 8D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? "
+    "44 0F 2F E7 0F 86 ?? ?? ?? ?? 48 8B 83";
+static const size_t kSigCheckStruct = 0x03;      // disp32 of "lea rcx,[rbp+Z]"
+static const size_t kSigCheckCall = 0x07;        // call Check(struct) – item filter (pickup path)
+static const size_t kSigCheckJe = 0x0E;          // je <next entity>
+static const size_t kSigCheckNear = 0x14;        // comiss xmm12,xmm7 (4 bytes) + jbe <pull> (6 bytes) -> nearStub
+static const size_t kSigCheckLootAll = 0x1E;
+static const size_t kLootAllGuestCall = 0x50;    // call GetCurrentEntity inside the loot-all block
+
+// Line of sight: "mov rdx,[rbx+X]; mov rcx,[rsp+50h]; call HasAreaLoot; test al,al; jne <skip raycast>"
 // Turning the jne into jmp skips the visibility raycast for every target.
 // (preceded by "ja" of the max-distance check; the same sequence after a "jbe" must stay untouched)
-static const char* kSigSight = "0F 87 ?? ?? ?? ?? 48 8B 93 58 04 00 00 48 8B 4C 24 50 E8 ?? ?? ?? ?? 84 C0 0F 85";
+// X = 458h up to 1.0.1.0, 470h in 1.0.2.0.
+static const char* kSigSight = "0F 87 ?? ?? ?? ?? 48 8B 93 ?? ?? 00 00 48 8B 4C 24 50 E8 ?? ?? ?? ?? 84 C0 0F 85";
 static const size_t kSigSightJne = 0x19;
 
 // System area_loot (pulls marked items to the player): drops them again beyond 1.75 / 3.5 m
 // (registers left open: 1.0.1.0 renamed all of them; it compares the surface distance, linear)
+// It starts inside "test word [reg+5B0h],ax" (1.0.2.0: 5B8h, so from the 05 on).
 static const char* kSigPull =
-    "B0 05 00 00 74 ?? B2 08 49 8B ?? E8 ?? ?? ?? ?? 48 8B ?? ?? 84 C0 75 ?? "
+    "05 00 00 74 ?? B2 08 49 8B ?? E8 ?? ?? ?? ?? 48 8B ?? ?? 84 C0 75 ?? "
     "F3 44 0F 10 ?? ?? ?? ?? ?? EB ?? F3 44 0F 10";
-static const size_t kSigPullA = 0x1D;
-static const size_t kSigPullB = 0x28;
+static const size_t kSigPullA = 0x1C;
+static const size_t kSigPullB = 0x27;
 
-// Hold-E gate: "test byte [rdx+34h],80h; jne +3; xor al,al; ret"
-static const char* kSigGate = "F6 42 34 80 75 03 32 C0 C3 B8 00 10 00 00 66 85";
-static const size_t kSigGateJne = 0x04;
+// Hold-E gate: "test byte [rdx+34h],80h; jne +3; xor al,al; ret; mov eax,1000h; test word [rcx+X],ax"
+// X = the player state's flag word (5B0h up to 1.0.1.0, 5B8h in 1.0.2.0); GateHook reads it there.
+static const char* kSigGate = "F6 42 34 80 75 03 32 C0 C3 B8 00 10 00 00 66 85 81";
+static const size_t kSigGateFlags = 0x11;   // disp32 of the flag word
+static size_t g_gateFlagsOffset = 0;
 
 // Context offsets of player_control_action_sequence (component accessors / event outputs)
-static const size_t kCtxOfferRuntime = 0x488;   // InteractionOfferRuntime (random-access read)
-static size_t g_ctxAcceptEvent = 0;            // AcceptOfferedInteractionEvent output (1.0: 0x530, 1.0.1.0: 0x538), read from the vanilla emitter
+// InteractionOfferRuntime (random-access read) sits 28h behind AreaLootOverride: 460h/488h in 1.0.1.0.
+// 1.0.2.0 added one accessor at 468h and every accessor behind it moved by 18h (AreaLootOverride
+// 478h, AcceptOffered 538h -> 550h, the loot-all event 550h -> 568h), so 478h/4A0h. Taken relative to
+// the AreaLootOverride offset read from the game, so it follows the next shift. *Guess*: no game code
+// reads it with this context; the in-game check shows it ("Angenommen" lines in the log).
+static const size_t kOfferBehindAreaLoot = 0x28;
+static size_t g_ctxOfferRuntime = 0;           // g_ctxAreaLoot + kOfferBehindAreaLoot, set with it
+static size_t g_ctxAcceptEvent = 0;            // AcceptOfferedInteractionEvent output (1.0: 0x530, 1.0.1.0: 0x538, 1.0.2.0: 0x550), read from the vanilla emitter
 static const size_t kOfferIdOffset = 40;        // InteractionOfferRuntime.offerId
 static const size_t kOfferDisabledOffset = 46;  // InteractionOfferRuntime.isDisabled
 
@@ -1253,11 +1306,11 @@ static bool PickupSeenRecently(uint32_t key)
     return seen;
 }
 
-static uint32_t PickupKey(const void* entity, const void* component)
+static uint32_t PickupKey(const void* entity)
 {
     uint32_t id = 0;
     return SafeRead(static_cast<const uint8_t*>(entity) + 0x10, &id, 4) ? id   // entity id (+0x10)
-                                                                        : (uint32_t)reinterpret_cast<uintptr_t>(component);
+                                                                        : (uint32_t)reinterpret_cast<uintptr_t>(entity);
 }
 
 // wanted = false: we leave the pickup on purpose (ignore list, group off) - it is only marked as
@@ -1310,21 +1363,21 @@ static bool __fastcall KeepInContainer(uint32_t id)
 static volatile bool g_windowOpen = false;
 static volatile LONG64 g_statWindowBlocked = 0;
 
-// Pickup path of the magnet: called in place of the game's own "can this item be picked up" check
-// (component = PickupItem, item id in its first 4 bytes; entity = the pickup; dist2 = squared
-// distance from the player). The game's answer comes first.
-static bool __fastcall FilterPickup(uint32_t* component, void* entity, float dist2)
+// Pickup path of the magnet: called behind the game's own "can this item be picked up" check
+// (item = the magnet's copy of the RuntimePickupItem in the struct Check() reads, its id in the first
+// 4 bytes; entity = the pickup; dist2 = squared distance from the player). The game's answer comes first.
+static bool __fastcall FilterPickup(uint32_t* item, void* entity, float dist2)
 {
     Timed timed(g_tFilter);
     static volatile LONG s_pickupLogs = 0;
     if (g_cfg.debugLog && s_pickupLogs < 10 && InterlockedIncrement(&s_pickupLogs) <= 10)
-        Log("Zeiger: PickupItem=%p Entity=%p dist2=%.2f Gegenstand=%u", (void*)component, entity, dist2, component[0]);
+        Log("Zeiger: Gegenstand=%p Entity=%p dist2=%.2f Gegenstand=%u", (void*)item, entity, dist2, item[0]);
     if (g_windowOpen) { InterlockedIncrement64(&g_statWindowBlocked); return false; }
-    uint32_t key = PickupKey(entity, component);
+    uint32_t key = PickupKey(entity);
     bool wanted = GroupAllowed(TemplateOf(entity), dist2, false);
-    if (wanted && IsIgnoredItem(component[0])) {
+    if (wanted && IsIgnoredItem(item[0])) {
         InterlockedIncrement64(&g_statPickupFiltered);
-        NoteFiltered(component[0]);
+        NoteFiltered(item[0]);
         wanted = false;
     }
     bool stuck = PickupStuck(key, wanted);   // also marks the entity as "a real pickup" for the gate
@@ -1358,10 +1411,11 @@ static bool IsReleased(uint8_t* ctx, void* entity)
 // neighbours the coarse query returns). Only released targets go on; all others take the game's own
 // "next entity" jump as in the original. Up to 1.0.1 they went on into "loot all" without the accepted
 // interaction, so the game emptied objects mod.lua never released – boss loot lost its key that way.
-// The loot-all block has two entries: the gate stub below (corpses, chests, bushes: no PickupItem)
-// and the game's own fall-through behind the pickup check and the near-distance compare (ordinary
-// pickups in instant range). The gate notes its target here; OnLootAllTarget applies the delay and
-// the "no loot-all in the accept pass" rule only to that target. Same thread, same magnet pass.
+// The loot-all block has two entries: the gate in checkStub (corpses, chests, bushes: no pickup item;
+// 1.0.2.0: only after the game's permission and radius checks) and the game's own fall-through behind
+// the pickup check and the near-distance compare (ordinary pickups in instant range). The gate notes
+// its target here; OnLootAllTarget applies the delay and the "no loot-all in the accept pass" rule
+// only to that target. Same thread, same magnet pass.
 static thread_local void* g_gateEntity = nullptr;
 
 static bool GateDecision(uint8_t* ctx, uint8_t* gameRsp, float dist2);
@@ -1378,7 +1432,7 @@ static bool GateDecision(uint8_t* ctx, uint8_t* gameRsp, float dist2)
     Timed timed(g_tStub);
     if (g_windowOpen) { InterlockedIncrement64(&g_statWindowBlocked); return false; }
     void* entity = *reinterpret_cast<void**>(gameRsp + 0x50);
-    if (PickupSeenRecently(PickupKey(entity, entity))) {   // a pickup the game declined: next object, never loot-all
+    if (PickupSeenRecently(PickupKey(entity))) {   // a pickup the game declined: next object, never loot-all
         InterlockedIncrement64(&g_statPickupDeclined);
         static volatile LONG s_logs = 0;
         if (g_cfg.debugLog && s_logs < 30 && InterlockedIncrement(&s_logs) <= 30) {
@@ -1423,7 +1477,7 @@ static bool __fastcall OnLootAllTarget(uint8_t* ctx, uint8_t* gameRsp, uint32_t 
         if (!PickupLootDue(host)) { InterlockedIncrement64(&g_statPickupRepeat); return false; }   // taken a moment ago: not again
         if (g_ctxAreaLoot && !IsReleased(ctx, entity)) return true;   // not released by mod.lua: vanilla take, no accept
         uint8_t tmpP[64] = {};
-        void** slotP = g_getComponent(tmpP, entity, *reinterpret_cast<void**>(ctx + kCtxOfferRuntime));
+        void** slotP = g_getComponent(tmpP, entity, *reinterpret_cast<void**>(ctx + g_ctxOfferRuntime));
         uint8_t* offerP = slotP ? static_cast<uint8_t*>(*slotP) : nullptr;
         if (!offerP || offerP[kOfferDisabledOffset] || !FirstAcceptDue(host)) return true;
         uint8_t* evP = g_allocAccept(*reinterpret_cast<void**>(ctx + g_ctxAcceptEvent));
@@ -1453,7 +1507,7 @@ static bool __fastcall OnLootAllTarget(uint8_t* ctx, uint8_t* gameRsp, uint32_t 
         if (!seen && s_n < 30) { s_seen[s_n++] = host; InterlockedIncrement(&s_ptrLogs); Log("Zeiger: Ziel=%u Entity=%p World=%p Ctx=%p", host, entity, world, (void*)ctx); }
     }
     uint8_t tmp[64] = {};
-    void** slot = g_getComponent(tmp, entity, *reinterpret_cast<void**>(ctx + kCtxOfferRuntime));
+    void** slot = g_getComponent(tmp, entity, *reinterpret_cast<void**>(ctx + g_ctxOfferRuntime));
     uint8_t* offer = slot ? static_cast<uint8_t*>(*slot) : nullptr;
     bool usable = offer && !offer[kOfferDisabledOffset];
     uint32_t offerId = usable ? *reinterpret_cast<uint32_t*>(offer + kOfferIdOffset) : 0;
@@ -1514,12 +1568,12 @@ static void* __fastcall QueryHook(void* world, void* result, void* grid, void* b
     uint64_t before = *count;
     void* r;
     { Timed timed(g_tQueryPickups); r = g_origQuery(world, result, grid, box, hash, flag); }
-    if (hash != kHashPickupItem) return r;
+    if (hash != kHashRuntimePickupItem) return r;
     uint64_t mid = *count;
     // corpses, chests, bushes, crops (mod.lua decides with AreaLootOverride what may be accepted)
     { Timed timed(g_tQueryCorpses); g_origQuery(world, result, grid, box, kHashLootedCorpse, flag); }
-    // enemies for the "enemy nearby" pause: they have no PickupItem and no release, so the gate stub
-    // (OnNoPickupTarget) sees them, notes the distance and skips them
+    // enemies for the "enemy nearby" pause: they have no pickup item and no release, so the gate in
+    // checkStub (OnNoPickupTarget) sees them, notes the distance and skips them
     if (g_cfg.pauseNearEnemies) g_origQuery(world, result, grid, box, kHashEnemySettings, flag);
     InterlockedIncrement64(&g_statQueries);
     InterlockedAdd64(&g_statPickups, (LONG64)(mid - before));
@@ -1578,7 +1632,7 @@ static bool __fastcall GateHook(uint8_t* state, uint8_t* input, void* actor)
         if (now - s_lastPtrLog > 30000) { s_lastPtrLog = now; Log("Zeiger: Spielerzustand=%p Eingabe=%p Akteur=%p", (void*)state, (void*)input, actor); }
     }
     bool held = (input[0x34] & 0x80) != 0;
-    bool vanilla = held && ((*reinterpret_cast<uint16_t*>(state + 0x5B0) & 0x1000) || g_gateCheck(actor, 8));
+    bool vanilla = held && ((*reinterpret_cast<uint16_t*>(state + g_gateFlagsOffset) & 0x1000) || g_gateCheck(actor, 8));
     if (held) InterlockedIncrement64(&g_statGateHeld);
     if (vanilla) InterlockedIncrement64(&g_statGateVanilla);
     bool window = GameWindowOpen() || Overlay_MenuOpen();
@@ -1616,7 +1670,8 @@ struct NearData {
     uint8_t ignoreSight;    // read by sightStub: 1 = skip the visibility raycast
     uint8_t trampoline[16];
     uint8_t lootAllStub[64];
-    uint8_t gateStub[64];
+    uint8_t noPickupStub[32];
+    uint8_t checkStub[96];
     uint8_t questStub[128];
     uint8_t sightStub[48];
     uint8_t pickupStub[80];
@@ -1630,6 +1685,7 @@ static float g_vanillaNearDist = 0.5f;   // read from the game before patching
 struct Emit {
     uint8_t* p;
     void bytes(std::initializer_list<uint8_t> b) { for (uint8_t x : b) *p++ = x; }
+    void imm32(int32_t v) { memcpy(p, &v, 4); p += 4; }
     void imm64(uint64_t v) { memcpy(p, &v, 8); p += 8; }
     void rel32To(const void* target) { int32_t r = Rel32(p + 4, target); memcpy(p, &r, 4); p += 4; }
 };
@@ -1670,56 +1726,95 @@ static bool PatchQuestFilter()
     return true;
 }
 
-// The magnet's "can this pickup be looted" check ("lea rdx,[rbp+100h]; call Check" right behind the
-// PickupItem lookup, rcx = PickupItem component) is redirected to a stub that runs the game's check
-// and, when it says yes, FilterPickup on the component. Both calls keep the x64 stack alignment
-// (entry rsp = 8 mod 16, minus 28h = 0 mod 16).
-static void BuildPickupStub(uint8_t* call)
+// The game's "can this pickup be looted" check, Check(rcx = frame struct), runs in a stub that, when
+// the game says yes, also asks FilterPickup about the item at struct + itemOffset. Both calls keep the
+// x64 stack alignment (entry rsp = 8 mod 16, minus 28h = 0 mod 16). Called from checkStub.
+static void BuildPickupStub(uint8_t* original, int32_t itemOffset)
 {
-    uint8_t* original = call + 5 + *reinterpret_cast<int32_t*>(call + 1);
     Emit e{ g_near->pickupStub };
     e.bytes({ 0x48, 0x83, 0xEC, 0x28 });                 // sub rsp,28h
-    e.bytes({ 0x48, 0x89, 0x4C, 0x24, 0x20 });           // mov [rsp+20h],rcx (component)
+    e.bytes({ 0x48, 0x89, 0x4C, 0x24, 0x20 });           // mov [rsp+20h],rcx (struct)
     e.bytes({ 0x48, 0xB8 }); e.imm64(reinterpret_cast<uint64_t>(original));
-    e.bytes({ 0xFF, 0xD0 });                             // call original (rcx, rdx unchanged)
+    e.bytes({ 0xFF, 0xD0 });                             // call original (rcx unchanged)
     e.bytes({ 0x84, 0xC0 });                             // test al,al
-    e.bytes({ 0x74, 0x21 });                             // jz done (33 bytes)
-    e.bytes({ 0x48, 0x8B, 0x4C, 0x24, 0x20 });           // mov rcx,[rsp+20h]            (component)
+    e.bytes({ 0x74, 0x00 });                             // jz done (set below)
+    uint8_t* jzDone = e.p;
+    e.bytes({ 0x48, 0x8B, 0x4C, 0x24, 0x20 });           // mov rcx,[rsp+20h]            (struct)
+    e.bytes({ 0x48, 0x81, 0xC1 }); e.imm32(itemOffset);  // add rcx,itemOffset           (item)
     e.bytes({ 0x48, 0x8B, 0x94, 0x24, 0x80, 0x00, 0x00, 0x00 });   // mov rdx,[rsp+80h]  (entity = game rsp+50h)
     e.bytes({ 0xF3, 0x0F, 0x10, 0xD7 });                 // movss xmm2,xmm7              (surface distance)
     e.bytes({ 0xF3, 0x0F, 0x59, 0xD2 });                 // mulss xmm2,xmm2              (squared)
     e.bytes({ 0x48, 0xB8 }); e.imm64(reinterpret_cast<uint64_t>(&FilterPickup));
     e.bytes({ 0xFF, 0xD0 });                             // call FilterPickup
+    jzDone[-1] = static_cast<uint8_t>(e.p - jzDone);
     e.bytes({ 0x48, 0x83, 0xC4, 0x28 });                 // done: add rsp,28h
     e.bytes({ 0xC3 });                                   // ret
     FlushInstructionCache(GetCurrentProcess(), g_near->pickupStub, e.p - g_near->pickupStub);
-    int32_t rel = Rel32(call + 5, g_near->pickupStub);
-    WriteCode(call + 1, &rel, 4);
 }
 
-// "je <skip>" (0F 84 rel32) of the no-PickupItem check -> gate stub: OnNoPickupTarget(ctx = rbx,
-// gameRsp = rsp); released -> loot-all block, else the original skip target
-static void BuildGateStub(uint8_t* je, uint8_t* lootAll)
+// "jne <next entity>" behind the pickup lookup -> noPickupStub: an entity without a pickup item
+// (result byte = kNoPickupResult: our corpses, chests, bushes, enemies) goes on into the permission
+// and radius checks, any other failure takes the original jump.
+// What Patch() read and checked about the pickup lookup, for both stubs
+struct PickupLookup {
+    int32_t resultDisp;    // [rbp+resultDisp] = the lookup result byte
+    int32_t structDisp;    // [rbp+structDisp] = the struct Check() reads
+    int32_t itemOffset;    // the item copy inside that struct
+    uint8_t* nextEntity;   // the game's "next entity" (target of both the result jne and the je behind Check)
+};
+
+static void BuildNoPickupStub(uint8_t* site, const PickupLookup& lk)
 {
-    uint8_t* skip = je + 6 + *reinterpret_cast<int32_t*>(je + 2);
-    Emit g{ g_near->gateStub };
-    g.bytes({ 0x48, 0x8B, 0xCB,                       // mov rcx, rbx
+    uint8_t* jne = site + kSigNoPickupJne;
+    Emit e{ g_near->noPickupStub };
+    e.bytes({ 0x80, 0xBD }); e.imm32(lk.resultDisp);
+    e.bytes({ kNoPickupResult });                    // cmp byte [rbp+result],1Fh
+    e.bytes({ 0x0F, 0x85 }); e.rel32To(lk.nextEntity);   // jne next entity (vanilla)
+    e.bytes({ 0xE9 }); e.rel32To(jne + 6);               // jmp back (no pickup item: go on)
+    FlushInstructionCache(GetCurrentProcess(), g_near->noPickupStub, e.p - g_near->noPickupStub);
+    int32_t rel = Rel32(jne + 6, g_near->noPickupStub);
+    WriteCode(jne + 2, &rel, 4);
+}
+
+// "lea rcx,[rbp+struct]; call Check" (12 bytes) -> checkStub. A pickup runs Check() and FilterPickup
+// (pickupStub) and returns to the game's "test al,al". An entity without a pickup item goes to the
+// gate instead: OnNoPickupTarget(ctx = rbx, gameRsp = rsp); released -> loot-all block, else the
+// game's "next entity" (the je target behind Check).
+static void BuildCheckStub(uint8_t* site, const PickupLookup& lk, uint8_t* lootAll)
+{
+    uint8_t* call = site + kSigCheckCall;
+    BuildPickupStub(RelTarget(call + 1), lk.itemOffset);
+
+    Emit e{ g_near->checkStub };
+    e.bytes({ 0x80, 0xBD }); e.imm32(lk.resultDisp);
+    e.bytes({ kNoPickupResult });                    // cmp byte [rbp+result],1Fh
+    e.bytes({ 0x0F, 0x84 });                         // je gate (set below)
+    uint8_t* jeGate = e.p; e.p += 4;
+    e.bytes({ 0x48, 0x8D, 0x8D }); e.imm32(lk.structDisp);   // lea rcx,[rbp+struct]
+    e.bytes({ 0xE8 }); e.rel32To(g_near->pickupStub);     // call pickupStub
+    e.bytes({ 0xE9 }); e.rel32To(call + 5);               // jmp back to "test al,al"
+    int32_t toGate = Rel32(jeGate + 4, e.p);
+    memcpy(jeGate, &toGate, 4);
+    e.bytes({ 0x48, 0x8B, 0xCB,                       // gate: mov rcx, rbx
               0x48, 0x8B, 0xD4,                       // mov rdx, rsp
               0xF3, 0x0F, 0x10, 0xD7,                 // movss xmm2, xmm7 (surface distance of the target)
               0xF3, 0x0F, 0x59, 0xD2,                 // mulss xmm2, xmm2 (squared)
               0x48, 0x83, 0xEC, 0x20,                 // sub rsp, 20h
               0x48, 0xB8 });                          // mov rax, imm64
-    g.imm64(reinterpret_cast<uint64_t>(&OnNoPickupTarget));
-    g.bytes({ 0xFF, 0xD0,                             // call rax
+    e.imm64(reinterpret_cast<uint64_t>(&OnNoPickupTarget));
+    e.bytes({ 0xFF, 0xD0,                             // call rax
               0x48, 0x83, 0xC4, 0x20,                 // add rsp, 20h
               0x84, 0xC0,                             // test al, al
-              0x0F, 0x84 });                          // jz skip
-    g.rel32To(skip);
-    g.bytes({ 0xE9 });                                // jmp loot-all block
-    g.rel32To(lootAll);
-    FlushInstructionCache(GetCurrentProcess(), g_near->gateStub, g.p - g_near->gateStub);
-    int32_t jeRel = Rel32(je + 6, g_near->gateStub);
-    WriteCode(je + 2, &jeRel, 4);
+              0x0F, 0x84 });                          // jz nextEntity
+    e.rel32To(lk.nextEntity);
+    e.bytes({ 0xE9 });                                // jmp loot-all block
+    e.rel32To(lootAll);
+    FlushInstructionCache(GetCurrentProcess(), g_near->checkStub, e.p - g_near->checkStub);
+
+    uint8_t jmp[12] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+    int32_t rel = Rel32(site + 5, g_near->checkStub);
+    memcpy(jmp + 1, &rel, 4);
+    WriteCode(site, jmp, sizeof jmp);
 }
 
 // Line of sight: the "jne <skip raycast>" (0F 85 rel32) jumps to sightStub, which keeps the
@@ -2118,6 +2213,7 @@ static bool Patch()
         { "gate", kSigGate, false, nullptr },
         { "pull", kSigPull, false, nullptr },
         { "sight", kSigSight, true, nullptr },
+        { "check", kSigCheck, true, nullptr },
     };
     const size_t kMagnetSize = 0x1000;
     bool ok = true;
@@ -2137,7 +2233,12 @@ static bool Patch()
     if (!ok) return false;
     uint8_t* box = sites[0].at; uint8_t* radii = sites[1].at; uint8_t* query = sites[2].at;
     uint8_t* noPickup = sites[3].at; uint8_t* gate = sites[4].at; uint8_t* pull = sites[5].at;
-    uint8_t* sight = sites[6].at;
+    uint8_t* sight = sites[6].at; uint8_t* check = sites[7].at;
+    // Order inside the magnet: lookup result, then (permission and radius checks) Check()
+    if (check <= noPickup || check > noPickup + kCheckMaxAfterNoPickup) {
+        Log("Muster 'check' liegt nicht hinter 'noPickup' (%p / %p)", (void*)noPickup, (void*)check);
+        return false;
+    }
 
     // The patterns say where; the constants say whether the code still means the same. A build that
     // shuffles or retunes them must not be patched blindly.
@@ -2159,6 +2260,34 @@ static bool Patch()
     }
     if (!ok) return false;
 
+    // What the stubs assume about the pickup lookup (tools/check_exe.py checks the same): the call right
+    // before the result byte is the helper that writes kNoPickupResult for "no pickup item", the result
+    // jne and the je behind Check() both go to "next entity", and the item copy lies inside Check()'s struct.
+    PickupLookup lk;
+    lk.resultDisp = *reinterpret_cast<int32_t*>(noPickup + kSigNoPickupResult);
+    lk.structDisp = *reinterpret_cast<int32_t*>(check + kSigCheckStruct);
+    lk.itemOffset = *reinterpret_cast<int32_t*>(noPickup + kSigNoPickupItem) - lk.structDisp;
+    lk.nextEntity = RelTarget(check + kSigCheckJe + 2);
+    {
+        uint8_t* helperCall = noPickup - 5;
+        bool marker = false;
+        if (helperCall[0] == 0xE8) {
+            uint8_t* helper = RelTarget(helperCall + 1);
+            const uint8_t want[] = { 0xC6, 0x03, kNoPickupResult };   // mov byte [rbx],1Fh
+            for (uint8_t* p = helper; p < helper + kHelperScan && !marker; ++p) marker = memcmp(p, want, sizeof want) == 0;
+        }
+        bool sameSkip = RelTarget(noPickup + kSigNoPickupJne + 2) == lk.nextEntity;
+        if (!marker || !sameSkip || lk.itemOffset <= 0 || lk.itemOffset >= (int32_t)kItemMaxInStruct) {
+            Log("Aufhebe-Abfrage passt nicht (Ergebnis %d, Sprungziel %d, Gegenstand +%X)", marker, sameSkip, lk.itemOffset);
+            return false;
+        }
+    }
+    // The magnet must still ask for RuntimePickupItem; QueryHook adds the corpse queries only behind it.
+    if (*reinterpret_cast<const uint32_t*>(RelTarget(query + kSigQueryHash)) != kHashRuntimePickupItem) {
+        Log("Magnet-Abfrage ist nicht RuntimePickupItem (%08X)", *reinterpret_cast<const uint32_t*>(RelTarget(query + kSigQueryHash)));
+        return false;
+    }
+
     g_near = reinterpret_cast<NearData*>(AllocNear(g_textStart, sizeof(NearData)));
     if (!g_near || !InRel32(g_textStart, g_near) || !InRel32(g_textStart + g_textSize, g_near)) {
         Log("Kein Speicher in Reichweite des Spielcodes");
@@ -2175,27 +2304,40 @@ static bool Patch()
     // Instant loot: everything inside the radius is looted directly instead of being pulled.
     // Static things (mushrooms, fireflies in bushes) cannot be pulled and would never arrive.
     // Always our own float, so the menu can switch it while the game runs.
-    BuildNearStub(noPickup + kSigNoPickupNear);
+    BuildNearStub(check + kSigCheckNear);
     PatchDisp(pull + kSigPullA, &g_near->radiusA);
     PatchDisp(pull + kSigPullB, &g_near->radiusB);
 
     BuildSightStub(sight + kSigSightJne);
 
     // Loot-all targets (chests, bushes, crops, corpses): extra queries + jump to the loot-all event
-    // when there is no PickupItem. Always installed; QueryHook asks for corpses only while enabled.
+    // when there is no pickup item. Always installed; QueryHook asks for corpses only while enabled.
     {
         uint8_t* call = query + kSigQueryCall;
-        g_origQuery = reinterpret_cast<QueryFn>(call + 5 + *reinterpret_cast<int32_t*>(call + 1));
+        g_origQuery = reinterpret_cast<QueryFn>(RelTarget(call + 1));
         WriteJumpAbs(g_near->trampoline, &QueryHook);
         int32_t rel = Rel32(call + 5, g_near->trampoline);
         WriteCode(call + 1, &rel, 4);
 
+        // Accessor of AreaLootOverride: the magnet's own first check, right behind the query call
+        int areaCount = 0;
+        uint8_t* areaSite = FindUnique(kSigAreaLoot, &areaCount);
+        if (areaSite && areaSite > call && areaSite < call + 0x200) {
+            g_ctxAreaLoot = *reinterpret_cast<uint32_t*>(areaSite + 3);
+            g_ctxOfferRuntime = g_ctxAreaLoot + kOfferBehindAreaLoot;
+            Log("Freigabe-Prüfung aktiv (AreaLootOverride, Kontext +%zX, Angebot +%zX)", g_ctxAreaLoot, g_ctxOfferRuntime);
+        } else {
+            Log("Muster 'areaLoot' gefunden: %d mal – Freigabe-Prüfung und Annahme aus (Leichen/Büsche ohne Annahme)", areaCount);
+            areaSite = nullptr;
+        }
+
         // Game helpers, taken from call sites next to the verified patterns
-        uint8_t* getCall = noPickup - 5;               // call GetComponent (PickupItem lookup)
-        uint8_t* guestCall = noPickup + 0x7A;          // call GetCurrentEntity (loot-all block)
-        if (getCall[0] == 0xE8 && guestCall[0] == 0xE8) {
-            g_getComponent = reinterpret_cast<GetComponentFn>(getCall + 5 + *reinterpret_cast<int32_t*>(getCall + 1));
-            g_getGuest = reinterpret_cast<GetIdFn>(guestCall + 5 + *reinterpret_cast<int32_t*>(guestCall + 1));
+        uint8_t* lootAll = check + kSigCheckLootAll;
+        uint8_t* getCall = areaSite ? areaSite + kSigAreaLootGetCall : nullptr;   // call GetComponent (AreaLootOverride)
+        uint8_t* guestCall = lootAll + kLootAllGuestCall;           // call GetCurrentEntity (loot-all block)
+        if (getCall && getCall[0] == 0xE8 && guestCall[0] == 0xE8) {
+            g_getComponent = reinterpret_cast<GetComponentFn>(RelTarget(getCall + 1));
+            g_getGuest = reinterpret_cast<GetIdFn>(RelTarget(guestCall + 1));
         }
         // The header pattern occurs twice in a row in the vanilla emitter; both call the same function.
         int n1 = 0, n2 = 0;
@@ -2222,14 +2364,11 @@ static bool Patch()
 
         // Every target that reaches the loot-all event block (pickups with an inventory like fireflies,
         // corpses, bushes, chests) first gets OnLootAllTarget(ctx=rbx, gameRsp=rsp, host=edi).
-        // The block starts with "mov rax,[rbx+X]" (7 bytes; 1.0: 548h, 1.0.1.0: 550h, copied as found);
+        // The block starts with "mov rax,[rbx+X]" (7 bytes; 1.0: 548h, 1.0.1.0: 550h, 1.0.2.0: 568h, copied as found);
         // it is replaced by a jmp to the stub,
         // which runs the call and then either the displaced instruction and the jump back (loot-all
-        // allowed) or the game's "next entity" path, the original target of the no-PickupItem je
-        // (same as in BuildGateStub) - so the accept and the loot-all never run in the same pass.
-        uint8_t* lootAll = noPickup + kSigNoPickupLootAll;
-        uint8_t* noPickupJe = noPickup + kSigNoPickupJe;
-        uint8_t* nextEntity = noPickupJe + 6 + *reinterpret_cast<int32_t*>(noPickupJe + 2);
+        // allowed) or the game's "next entity" path, the target of the je behind Check()
+        // (same as in BuildCheckStub) - so the accept and the loot-all never run in the same pass.
         uint8_t kBlockEntry[7];
         memcpy(kBlockEntry, lootAll, sizeof kBlockEntry);
         if (kBlockEntry[0] != 0x48 || kBlockEntry[1] != 0x8B || kBlockEntry[2] != 0x83 || kBlockEntry[5] || kBlockEntry[6]) {
@@ -2253,7 +2392,7 @@ static bool Patch()
                                  0x84, 0xC0,                  // test al, al
                                  0x0F, 0x84 };                // jz nextEntity
         memcpy(s + k, post, sizeof post); k += sizeof post;
-        int32_t skipRel = Rel32(s + k + 4, nextEntity);
+        int32_t skipRel = Rel32(s + k + 4, lk.nextEntity);
         memcpy(s + k, &skipRel, 4); k += 4;
         memcpy(s + k, kBlockEntry, sizeof kBlockEntry); k += sizeof kBlockEntry;   // mov rax,[rbx+X]
         s[k++] = 0xE9;                                        // jmp back behind the displaced instruction
@@ -2266,25 +2405,13 @@ static bool Patch()
         memcpy(entryJmp + 1, &toStub, 4);
         WriteCode(lootAll, entryJmp, sizeof entryJmp);
 
-        // Targets without PickupItem (corpses, bushes, chests) go through the release check into the
-        // loot-all block; not released -> the original jump target ("next entity", only rax and rbp
-        // are used there, rbx = context as here)
-        BuildGateStub(noPickup + kSigNoPickupJe, lootAll);
-
-        // Item filter on the pickup path: the game's check call right behind the PickupItem lookup
-        uint8_t* pickupCall = noPickup + kSigNoPickupCheck;
-        if (pickupCall[0] == 0xE8) BuildPickupStub(pickupCall);
-        else Log("Pruefaufruf der Bodenbeute passt nicht – Gegenstandsfilter nur fuer Behaelter");
-
-        // Accessor of AreaLootOverride: the magnet's own first check, right behind the query call
-        int areaCount = 0;
-        uint8_t* areaSite = FindUnique(kSigAreaLoot, &areaCount);
-        if (areaSite && areaSite > call && areaSite < call + 0x200) {
-            g_ctxAreaLoot = *reinterpret_cast<uint32_t*>(areaSite + 3);
-            Log("Freigabe-Prüfung aktiv (AreaLootOverride, Kontext +%zX)", g_ctxAreaLoot);
-        } else {
-            Log("Muster 'areaLoot' gefunden: %d mal – Freigabe-Prüfung aus (wie 1.0.0)", areaCount);
-        }
+        // Targets without a pickup item (corpses, bushes, chests) pass the game's permission and
+        // radius checks (noPickupStub), then go through the release check into the loot-all block;
+        // not released -> the game's "next entity" (only rax and rbp are used there, rbx = context
+        // as here). Pickups get the item filter behind the game's Check() (pickupStub).
+        // checkStub first: only once it handles them may the 1Fh entities reach Check().
+        BuildCheckStub(check, lk, lootAll);
+        BuildNoPickupStub(noPickup, lk);
 
         LoadQuestItems();
         PatchQuestFilter();   // quest items and the item filter (ignoreItems, may be set later in the menu)
@@ -2292,15 +2419,16 @@ static bool Patch()
 
     // Gate: replaced by GateHook (automatic mode + diagnostics). The vanilla helper is the
     // "jmp rel32" at the end of the gate: "B2 08 49 8B C8 E9 rel32" at +0x1A.
+    // The flag word offset sits in "test word [rcx+X],ax" at +0x0E (read before the jump covers the gate).
     static const uint8_t tail[] = { 0xB2, 0x08, 0x49, 0x8B, 0xC8, 0xE9 };
-    if (memcmp(gate + 0x1A, tail, sizeof tail) != 0) {
+    g_gateFlagsOffset = *reinterpret_cast<uint32_t*>(gate + kSigGateFlags);
+    if (memcmp(gate + 0x1A, tail, sizeof tail) != 0 || g_gateFlagsOffset >= 0x1000 || (g_gateFlagsOffset & 1)) {
         Log("Gate-Ende passt nicht – Auto-Modus nicht aktiv");
     } else {
         uint8_t* jmp = gate + 0x1F;
         g_gateCheck = reinterpret_cast<GateCheckFn>(jmp + 5 + *reinterpret_cast<int32_t*>(jmp + 1));
         WriteJumpAbs(gate, &GateHook);
     }
-    (void)kSigGateJne;
     return true;
 }
 

@@ -23,13 +23,15 @@ The Lua part and the data files are the original 1.1.8, except the fix3 change f
 
 The script reads every `kSig*` pattern and offset from `native/main.cpp` and replays `Patch()` and `PatchQuestFilter()` on the exe file:
 
-- the seven core patterns, each found exactly once (four of them inside the 0x1000-byte magnet window that starts at `box`);
+- the eight core patterns, each found exactly once (five of them inside the 0x1000-byte magnet window that starts at `box`), and `check` behind `noPickup`;
 - the six constants of the value check (7.0, 0.5, 3.5, 1.75, 1.75, 3.5);
-- the bytes the stubs rewrite (near site, the je, the check call, the helper calls, the loot-all block, the sight jne, the query call, the gate tail);
+- the magnet's query hash (`kHashRuntimePickupItem`, keen::ecs::RuntimePickupItem since 1.0.2.0);
+- the bytes the stubs rewrite (near site, the lookup result jne and its helper, the item offset inside Check()'s struct, the check call, the next-entity je, the loot-all block and its guest call, the sight jne, the query call, the gate tail and flag word);
 - the run-time lookups (`header`, `allocAccept`, the AcceptOffered context offset, `areaLoot`, `slotLoop`).
 
 It cannot check the meaning of the code: a game change like the 1.0.1.0 switch from squared centre distance to surface distance passes a pattern but needs reading the code.
-It also cannot check the context offsets that stay constants (`kCtxOfferRuntime` 0x488, the sight accessor 0x458 inside the `sight` pattern).
+1.0.2.0 was such a change too: the magnet now asks for RuntimePickupItem through a lookup helper, checks the player's permission for the place before the radius, and Check() takes a struct; fix5 keeps that order for corpses and chests as well.
+It also cannot check the InteractionOfferRuntime context offset, which is a guess taken `kOfferBehindAreaLoot` (0x28) behind AreaLootOverride; check_exe prints it, and only the "Angenommen" lines in game confirm it.
 CI runs `python tools/check_exe.py --parse-only`, which fails when `main.cpp` and the script no longer agree on the names.
 
 ## Growth stages (fix3)

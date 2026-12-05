@@ -1,10 +1,12 @@
-# Auto Loot Plus 1.1.8-fix4 (unofficial patch)
+# Auto Loot Plus 1.1.8-fix5 (unofficial patch)
 
-An unofficial patch that makes Auto Loot Plus 1.1.8 work with Enshrouded game version 1.0.1.0.
-After that game update the mod loaded but did nothing; its log said "Muster 'box' gefunden: 0 mal".
+An unofficial patch that makes Auto Loot Plus 1.1.8 work with Enshrouded game version 1.0.2.0 (patch #2, 1 December 2026).
+After that game update, and after 1.0.1.0 before it, the mod loaded but did nothing; its log said "Muster 'box' gefunden: 0 mal".
+fix5 is for 1.0.2.0 only; on 1.0.1.0 it changes nothing (use fix4 there).
 It also makes looting work under Linux / Proton again (see "Linux / Steam Deck").
 fix3 stops it from harvesting planted crops before they are ripe, and lets it harvest ripe planted hazelnut, coffee, dates, bananas and coconuts (see "Planted crops").
 fix4 ships every mod file the patch reads with the download, so "Ignore items" works without the original mod files.
+fix5 changes only `dinput8.dll` (and the version line in `mod.lua`).
 fix1 and fix2 change only `dinput8.dll`; fix3 changes only `mods\auto-loot-plus\src\mod.lua` and `mods\auto-loot-plus\templates.txt`; the other mod files are the original 1.1.8.
 
 ## Credit
@@ -29,12 +31,13 @@ To undo it, put the original 1.1.8 files back.
 ## Check that it works
 
 Start the game and open `auto-loot-plus.log` in the game folder.
-It should say "native 1.1.8-fix4", then "Patches angewendet" and "items.txt: 4262 Gegenstaende".
+It should say "native 1.1.8-fix5", then "Patches angewendet" and "items.txt: 4262 Gegenstaende".
 If it says "items.txt missing or empty", the "Ignore items" list has no suggestions: unpack `auto-loot-plus-mod-files.zip` into the game folder again.
 On any other game version it changes nothing and the log says why.
-The day's EML log in `logs\` says "[Auto Loot Plus] v1.1.8-fix4" and `targetsOff=142` (1 in 1.1.8; on the 4 November 2026 build).
+The day's EML log in `logs\` says "[Auto Loot Plus] v1.1.8-fix5" and `targetsOff=142` (1 in 1.1.8; on the 4 November 2026 build).
 
-Tested on Enshrouded 1.0.1.0 (2 November 2026, exe build stamp `6ae4601e`) and on the update of 4 November 2026 (Steam build 26430625, exe build stamp `6aeb144c`), which needed no change.
+fix5 was checked offline on Enshrouded 1.0.2.0 (Steam build 27093864, exe build stamp `6b10442d`): every pattern and constant, and a load test in which it patches a mapped copy of the game; not yet in the real game.
+fix4 was tested on Enshrouded 1.0.1.0 (2 November 2026, exe build stamp `6ae4601e`) and on the update of 4 November 2026 (Steam build 26430625, exe build stamp `6aeb144c`).
 
 ## Linux / Steam Deck
 
@@ -95,6 +98,7 @@ Run `build.cmd`; it fetches Dear ImGui and Vulkan-Headers at pinned versions and
 The first commit is the original 1.1.8 source as downloaded from the Nexus page.
 The later commits add the fixes, the build and this README; each commit message explains its change.
 
+- 1.1.8-fix5: works with game patch 1.0.2.0, which changed how the game's own auto-loot finds items and added a permission check; Auto Loot Plus follows the game's new rule, so visitors in someone else's game and places you have no permission for are not auto-looted, corpses and chests included.
 - 1.1.8-fix4: the download includes every mod file except `config.txt`, `items.txt` too, so "Ignore items" works without the original mod files; a missing `items.txt`, `quest_items.txt` or `templates.txt` is named in the log in English with the fix, and a missing `items.txt` also in the F8 menu.
 - 1.1.8-fix3: planted crops are no longer harvested before they are ripe, and ripe planted hazelnut, coffee, dates, bananas and coconuts are harvested (`mod.lua` and `templates.txt`; the DLL stays fix2's).
 - 1.1.8-fix2: looting works under Linux / Proton; the window pause trusts the mouse cursor only once the game has recentered it, plus the `windowCheck` setting (cause found by a Linux player on the Nexus page).

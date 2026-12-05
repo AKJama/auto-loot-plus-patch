@@ -28,7 +28,7 @@ def read_source(src: str) -> tuple[dict[str, str], dict[str, int]]:
     for m in re.finditer(r"static const char\* (kSig\w+)\s*=\s*((?:\s*\"[^\"]*\")+)\s*;", src):
         sigs[m.group(1)] = " ".join(re.findall(r"\"([^\"]*)\"", m.group(2)))
     consts = {m.group(1): int(m.group(2), 0)
-              for m in re.finditer(r"static const size_t (k\w+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*;", src)}
+              for m in re.finditer(r"static const (?:size_t|uint8_t|uint32_t) (k\w+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*;", src)}
     return sigs, consts
 
 
@@ -117,9 +117,11 @@ def check(img: Image, sigs: dict[str, str], c: dict[str, int]) -> int:
     gate = unique("gate", "kSigGate")
     pull = unique("pull", "kSigPull")
     sight = unique("sight", "kSigSight", *inside) if box is not None else None
-    if None in (box, radii, query, no_pickup, gate, pull, sight):
+    chk = unique("check", "kSigCheck", *inside) if box is not None else None
+    if None in (box, radii, query, no_pickup, gate, pull, sight, chk):
         r.check(False, "core sites", "a pattern is missing; ALP logs 'Nichts geaendert' and patches nothing")
         return r.failed
+    r.check(no_pickup < chk <= no_pickup + c["kCheckMaxAfterNoPickup"], "check behind noPickup", f"+{chk - no_pickup:#x}")
 
     print("Constants (the value check in Patch())")
     expect = [("box", box + c["kSigBoxDisp"], 7.0), ("near", radii + c["kSigRadiiNear"], 0.5),
@@ -130,25 +132,44 @@ def check(img: Image, sigs: dict[str, str], c: dict[str, int]) -> int:
         r.check(v == value, f"constant '{name}'", f"{v:g} (expected {value:g})")
 
     print("Sites the stubs rewrite")
-    near = no_pickup + c["kSigNoPickupNear"]
+    hash_at = query + c["kSigQueryHash"]
+    query_hash = img.u32(img.rel(hash_at, hash_at + 4))
+    want_hash = c["kHashRuntimePickupItem"]
+    r.check(query_hash == want_hash, "magnet query hash",
+            f"{query_hash:#010x} (expected keen::ecs::RuntimePickupItem {want_hash:#010x})")
+    near = chk + c["kSigCheckNear"]
     r.check(img.mem[near:near + 6] == bytes.fromhex("440F2FE70F86"), "near site", "comiss xmm12,xmm7; jbe rel32")
-    je = no_pickup + c["kSigNoPickupJe"]
-    r.check(img.mem[je:je + 2] == b"\x0f\x84", "no-PickupItem je")
-    check_call = no_pickup + c["kSigNoPickupCheck"]
-    r.check(img.mem[check_call] == 0xE8, "pickup check call")
-    get_call, guest_call = no_pickup - 5, no_pickup + 0x7A
-    r.check(img.mem[get_call] == 0xE8 and img.mem[guest_call] == 0xE8, "GetComponent / guest calls",
-            "call at noPickup-5 and noPickup+0x7A")
-    loot_all = no_pickup + c["kSigNoPickupLootAll"]
+    jne = no_pickup + c["kSigNoPickupJne"]
+    r.check(img.mem[jne:jne + 2] == b"\x0f\x85", "lookup result jne")
+    # The byte tested there is the lookup helper's result: the call right before writes it, and the
+    # helper writes kNoPickupResult when the entity has no pickup item (mov byte [rbx],1Fh).
+    result = img.i32(no_pickup + c["kSigNoPickupResult"])
+    helper_ok = img.mem[no_pickup - 5] == 0xE8
+    helper = img.rel(no_pickup - 4, no_pickup) if helper_ok else 0
+    marker = bytes([0xC6, 0x03, c["kNoPickupResult"]])
+    helper_ok = helper_ok and img.mem.find(marker, helper, helper + c["kHelperScan"]) != -1
+    r.check(helper_ok, "lookup helper", f"call at noPickup-5 writes {c['kNoPickupResult']:#x} (no pickup item), "
+            f"result byte at rbp+{result:#x}")
+    item = img.i32(no_pickup + c["kSigNoPickupItem"])
+    struct_disp = img.i32(chk + c["kSigCheckStruct"])
+    r.check(0 < item - struct_disp < c["kItemMaxInStruct"], "item inside the Check() struct", f"struct+{item - struct_disp:#x}")
+    r.check(img.mem[chk + c["kSigCheckCall"]] == 0xE8, "pickup check call")
+    je = chk + c["kSigCheckJe"]
+    r.check(img.mem[je:je + 2] == b"\x0f\x84" and img.rel(jne + 2, jne + 6) == img.rel(je + 2, je + 6),
+            "next-entity je", "same target as the lookup result jne")
+    loot_all = chk + c["kSigCheckLootAll"]
     entry = img.mem[loot_all:loot_all + 7]
     entry_ok = entry[:3] == b"\x48\x8b\x83" and entry[5:7] == b"\0\0"
     r.check(entry_ok, "loot-all block", f"mov rax,[rbx+{img.u32(loot_all + 3):#x}]" if entry_ok else entry.hex(" "))
+    guest_call = loot_all + c["kLootAllGuestCall"]
+    r.check(img.mem[guest_call] == 0xE8, "guest call", f"call at lootAll+{c['kLootAllGuestCall']:#x}")
     jne = sight + c["kSigSightJne"]
     r.check(img.mem[jne:jne + 2] == b"\x0f\x85", "sight jne")
     call = query + c["kSigQueryCall"]
     r.check(img.mem[call] == 0xE8, "query call")
-    r.check(img.mem[gate + 0x1A:gate + 0x20] == bytes.fromhex("B208498BC8E9"), "gate tail", "B2 08 49 8B C8 E9")
-
+    flags = img.u32(gate + c["kSigGateFlags"])
+    r.check(img.mem[gate + 0x1A:gate + 0x20] == bytes.fromhex("B208498BC8E9") and flags < 0x1000 and not flags & 1,
+            "gate tail", f"B2 08 49 8B C8 E9, flag word at +{flags:#x}")
     print("Looked up at run time (ALP degrades with a log line if these fail)")
     headers = img.find(sigs["kSigHeader"])
     r.check(len(headers) >= 1, "pattern 'header'", f"{len(headers)} match(es), first used")
@@ -164,20 +185,29 @@ def check(img: Image, sigs: dict[str, str], c: dict[str, int]) -> int:
                 break
         r.check(offset != 0, "AcceptOffered output", f"context +{offset:#x}" if offset else "not found")
     areas = img.find(sigs["kSigAreaLoot"])
-    area_ok = len(areas) == 1 and call < areas[0] < call + 0x200
+    area_ok = len(areas) == 1 and call < areas[0] < call + 0x200 and img.mem[areas[0] + c["kSigAreaLootGetCall"]] == 0xE8
     r.check(area_ok, "pattern 'areaLoot'", f"{len(areas)} match(es)"
-            + (f", context +{img.u32(areas[0] + 3):#x}" if area_ok else ", must be one, within 0x200 after the query call"))
+            + (f", context +{img.u32(areas[0] + 3):#x}, GetComponent call at +{c['kSigAreaLootGetCall']:#x}" if area_ok
+               else ", must be one, within 0x200 after the query call, with the GetComponent call at kSigAreaLootGetCall"))
+    if area_ok:
+        # The InteractionOfferRuntime accessor is taken kOfferBehindAreaLoot behind AreaLootOverride (a guess
+        # that held in 1.0.1.0 and 1.0.2.0); this prints the offset ALP will use, for the in-game check.
+        offer = img.u32(areas[0] + 3) + c["kOfferBehindAreaLoot"]
+        print(f"  info  InteractionOfferRuntime offset: context +{offer:#x} (guess, see main.cpp)")
     slots = img.find(sigs["kSigSlotLoop"])
     slot_ok = len(slots) == 1 and img.mem[slots[0] + c["kSlotLoopSite"] + 3:slots[0] + c["kSlotLoopSite"] + 5] == b"\x0f\x84"
     r.check(slot_ok, "pattern 'slotLoop'", f"{len(slots)} match(es)")
     return r.failed
 
 
-NEEDED_SIGS = ("kSigBox", "kSigRadii", "kSigQuery", "kSigNoPickup", "kSigGate", "kSigPull", "kSigSight",
-               "kSigHeader", "kSigAllocAccept", "kSigAreaLoot", "kSigSlotLoop")
-NEEDED_CONSTS = ("kSigBoxDisp", "kSigRadiiNear", "kSigRadiiB", "kSigRadiiA", "kSigQueryCall", "kSigNoPickupJe",
-                 "kSigNoPickupCheck", "kSigNoPickupNear", "kSigNoPickupLootAll", "kSigSightJne", "kSigPullA",
-                 "kSigPullB", "kSlotLoopSite")
+NEEDED_SIGS = ("kSigBox", "kSigRadii", "kSigQuery", "kSigNoPickup", "kSigCheck", "kSigGate", "kSigPull",
+               "kSigSight", "kSigHeader", "kSigAllocAccept", "kSigAreaLoot", "kSigSlotLoop")
+NEEDED_CONSTS = ("kSigBoxDisp", "kSigRadiiNear", "kSigRadiiB", "kSigRadiiA", "kSigQueryHash", "kSigQueryCall",
+                 "kSigNoPickupResult", "kSigNoPickupJne", "kSigNoPickupItem", "kNoPickupResult",
+                 "kSigCheckStruct", "kSigCheckCall", "kSigCheckJe", "kSigCheckNear", "kSigCheckLootAll",
+                 "kLootAllGuestCall", "kSigSightJne", "kSigPullA", "kSigPullB", "kSigGateFlags", "kOfferBehindAreaLoot",
+                 "kSlotLoopSite", "kSigAreaLootGetCall", "kHelperScan", "kCheckMaxAfterNoPickup", "kItemMaxInStruct",
+                 "kHashRuntimePickupItem")
 
 
 def main(argv: list[str]) -> int:
